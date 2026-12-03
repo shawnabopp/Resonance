@@ -1456,7 +1456,7 @@
       this.wasSurprised = s.surprise > .15;
       if (s.spike !== this.lastSpike) { this.lastSpike = s.spike; this.trigger('clap'); }
       if (model.stage === 'demo' && s.handPresent && s.handSpeed > 1.5) this.trigger('retreat');
-      this.relationship.update(now, s, this.engaged, !document.hidden);
+      this.relationship.update(now, s, this.engaged && (model.stage === "demo" || live.active && now-live.resultAt<1500), !document.hidden);
       this.fam = this.relationship.value;
       sm.closeness = approach(sm.closeness, this.fam, 1.2, dt);
       // A visible hand wakes movement even if the face is outside the camera frame.
@@ -1483,7 +1483,7 @@
       // A closed hand keeps its gathering effect even when both arms are open.
       const bodyExpansion = sm.bodySpread * .28 * (1 - sm.hand * (1 - sm.open) * .8);
       const waking = this.engaged ? 1 - Math.exp(-this.wakeAge * 5) : 1;
-      const naturalExpansion = 1 + sm.smile * .23 - sm.sad * .27 + open + bodyExpansion + sm.level * .1 + surprise * .52 * motionFactor - retreat * .2;
+      const naturalExpansion = 1 + (this.socialPulse || 0) * .22 + sm.smile * .23 - sm.sad * .27 + open + bodyExpansion + sm.level * .1 + surprise * .52 * motionFactor - retreat * .2;
       // Depth retreat owns shape/position briefly, even with a fully open hand.
       const expansion = clamp(lerp(naturalExpansion, .72, depth), .6, 1.75) * (.82 + .18 * waking);
       sm.expansion = approach(sm.expansion, expansion, 5, dt);
@@ -1492,7 +1492,7 @@
       const radiusFactor = this.thumbnail ? .3 : this.compact ? .33 : .245;
       const R = Math.min(W, H) * radiusFactor;
       this.radius = R;
-      let tx = W / 2, ty = H / 2;
+      let tx = W / 2 + (this.socialSway || 0)*R, ty = H / 2 - (this.socialPulse || 0)*R*.24;
       if (this.engaged) {
         if (s.facePresent && now <= s.presenceUntil) {
           const willingness = (.08 + closeness * .32) * awake;
@@ -1530,6 +1530,7 @@
       ctx.globalCompositeOperation = 'source-over'; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
       ctx.globalCompositeOperation = 'lighter';
       const [r, g, b] = this.color.map(Math.round), color = `rgb(${r},${g},${b})`;
+      if(this.socialPulse>0) { ctx.beginPath(); ctx.strokeStyle = `rgba(${r},${g},${b},${this.socialPulse*.18})`; ctx.lineWidth=1; ctx.arc(this.cx,this.cy,R*(1.1+this.socialPulse*.7),0,Math.PI*2);ctx.stroke(); }
       const halo = ctx.createRadialGradient(this.cx, this.cy, 0, this.cx, this.cy, R * 1.65 * (1 - depth * .28));
       halo.addColorStop(0, `rgba(${r},${g},${b},.12)`); halo.addColorStop(.4, `rgba(${r},${g},${b},.025)`); halo.addColorStop(1, 'transparent');
       ctx.fillStyle = halo; ctx.fillRect(0, 0, W, H);
@@ -1611,6 +1612,33 @@
   const creature = new Creature($('#creature'), { count: matchMedia('(max-width: 767px)').matches ? 2300 : 3600 });
   const live = new LiveInput();
   const sounds = new ExperienceAudio();
+  const memoryKey = 'resonance.memory.v1';
+  let memory = { value: .04, seconds: 0, lastVisit: 0 };
+  try { const m = JSON.parse(localStorage.getItem(memoryKey)); if (m && Number.isFinite(m.value) && Number.isFinite(m.seconds)) memory = m; } catch {}
+  function saveMemory() { try { localStorage.setItem(memoryKey, JSON.stringify({...memory, shape:model.shape, theme:model.theme})); } catch {} }
+  const social = { last:0, idle:0, next:20, invited:-Infinity, waiting:0, pulse:0, stable:0, away:false, prev:{} };
+  function resetSocial() { Object.assign(social,{last:0,idle:0,next:15+Math.random()*10,waiting:0,pulse:0,stable:0,prev:{}}); creature.socialPulse=creature.socialSway=0; }
+  function updateCompanion(now) {
+    if(model.stage!=='live') return;
+    const dt=social.last?Math.min(.1,(now-social.last)/1000):0; social.last=now;
+    const s=creature.s, tracked=live.active && now-live.resultAt<1500;
+    const present=tracked && s.facePresent && now<=s.presenceUntil;
+    const v={smile:s.smile,hand:s.handPresent?s.handSpeed:0,finger:s.handPresent?s.handOpen:.5,voice:sounds.guardMicrophone(now)?0:s.level}, o=social.prev;
+    const fresh=(v.smile>.25 && o.smile<.15)||(v.hand>.15 && o.hand<.08)||Math.abs(v.finger-(o.finger??v.finger))>.08||(v.voice>.12 && o.voice<.06); social.prev=v;
+    const busy=v.hand>.12 || v.voice>.08 || s.bodyMotion>.15 || s.smile>.2;
+    const blocked=!present || !!document.querySelector('dialog[open]') || creature.events.depth<4 || creature.events.retreat<4;
+    if(tracked && !present && creature.relationship.absence>5) social.away=true;
+    social.stable=present?social.stable+dt:0;
+    if(social.stable>1 && social.away) { social.away=false; creature.awaken(); social.pulse=3; /* Session wake owns the sound; welcome stays visual. */ }
+    if(present) { memory.seconds+=dt; memory.value=creature.relationship.value; memory.lastVisit=Date.now(); }
+    if(now-(social.saved||0)>2000) {saveMemory();social.saved=now;}
+    if(social.waiting && fresh && !blocked) {social.waiting=0;social.pulse=3;social.replyUntil=now+3000;creature.relationship.value=clamp(creature.relationship.value+.012,.04,1);memory.value=creature.relationship.value;sounds.request('happy','invitation response');saveMemory();}
+    if(social.waiting && (now>social.waiting || blocked)) social.waiting=0;
+    social.idle=busy||blocked?0:social.idle+dt;
+    if(!social.waiting && social.idle>social.next && now-social.invited>30000 && !blocked) {social.invited=now;social.waiting=now+6000+Math.random()*2000;social.pulse=3;social.idle=0;social.next=15+Math.random()*10;sounds.request('curious','invitation');}
+    social.pulse=Math.max(0,social.pulse-dt);const p=Math.sin(Math.PI*social.pulse/3);
+    creature.socialPulse=blocked||(busy&&now>(social.replyUntil||0))?0:p;creature.socialSway=blocked||busy?0:Math.sin(now/280)*p*.22;
+  }
   const previews = [];
   let toastTimer, lastUI = 0, lastSoundInput = { value: 0, time: 0 }, pointer = null;
   function toast(message) { clearTimeout(toastTimer); $('#toast').textContent = message; $('#toast').hidden = false; toastTimer = setTimeout(() => $('#toast').hidden = true, 2400); }
@@ -1623,7 +1651,7 @@
       const preview = new Creature(button.querySelector('canvas'), { count: 440, shape: shape.id, thumbnail: true });
       previews.push(preview);
       button.addEventListener('click', () => {
-        model.shape = shape.id; creature.setShape(shape.id);
+        model.shape = shape.id; creature.setShape(shape.id); saveMemory();
         $$('[data-shape]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.shape === shape.id)));
       });
     }));
@@ -1633,7 +1661,7 @@
       button.setAttribute('aria-pressed', String(index === model.theme)); button.style.setProperty('--swatch', theme.ui);
       button.innerHTML = '<span></span>'; container.append(button);
       button.addEventListener('click', () => {
-        model.theme = index; document.documentElement.style.setProperty('--accent', theme.ui);
+        model.theme = index; saveMemory(); document.documentElement.style.setProperty('--accent', theme.ui);
         document.documentElement.style.setProperty('--particle', theme.p);
         const deep = index === 2 ? '#304B3D' : `rgb(${rgb(theme.ui).map(v => Math.round(v * .4)).join(',')})`;
         document.documentElement.style.setProperty('--deep', deep); creature.setTheme(theme.p);
@@ -1668,6 +1696,10 @@
   }
   function setStage(stage) {
     const previous = model.stage;
+    if(previous==='live') {memory.value=creature.relationship.value;saveMemory();}
+    resetSocial();
+    if(stage==='live') {creature.relationship.value=clamp(memory.value,.04,1);creature.relationship.pause();social.away=memory.seconds>0;}
+    else if(stage==='demo') creature.relationship.reset();
     closeControls(false);
     if (stage !== 'live') hideHelpNudge();
     if (stage !== 'live' && stage !== 'loading') live.stop();
@@ -2134,14 +2166,20 @@
     const text = !present && !s.handPresent && !s.bodyPresent && creature.relationship.absence >= 8 ? 'Resting quietly. Come back whenever you like.' : reactions.length ? reactions.join(' · ') : present ? 'Just being here brings you closer.' : 'Take your time. Your bond stays.';
     if ($('#reaction').textContent !== text) $('#reaction').textContent = text;
   }
-  renderPickers(); syncControls(); sounds.prepareMusic(); syncPlaybackControls();
+  renderPickers();
+  const storedShape=memory.shape, storedTheme=memory.theme;
+  if(SHAPES.some(x=>x.id===storedShape)) document.querySelector('[data-shape="'+storedShape+'"]')?.click();
+  if(Number.isInteger(storedTheme)&&THEMES[storedTheme]) document.querySelector('[data-theme="'+storedTheme+'"]')?.click();
+  $('#reset-memory').addEventListener('click',()=>{if(!confirm('Reset familiarity and time together?'))return;memory.value=.04;memory.seconds=0;memory.lastVisit=0;if(model.stage==='live'){creature.relationship.reset();creature.fam=.04;}resetSocial();saveMemory();toast('Relationship memory reset.');});
+  window.addEventListener('pagehide',saveMemory);
+  syncControls(); sounds.prepareMusic(); syncPlaybackControls();
   let lastTime = performance.now();
   function frame(now) {
     const dt = Math.min(.04, Math.max(0, (now - lastTime) / 1000)); lastTime = now;
     if (!document.hidden) {
       if (model.stage === 'demo') feedDemo(dt);
       else if (model.stage === 'live') live.update(now, dt);
-      creature.update(dt, now); sounds.update(now, creature.s, creature.fam, creature.eventCounts); creature.draw();
+      creature.update(dt, now); updateCompanion(now); sounds.update(now, creature.s, creature.fam, creature.eventCounts); creature.draw();
       for (const preview of previews) if (preview.canvas.getClientRects().length) { preview.update(dt); preview.draw(); }
       if (now - lastUI > 250) { updateStatus(); lastUI = now; }
     }
